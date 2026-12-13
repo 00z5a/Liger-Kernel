@@ -13,12 +13,16 @@ except Exception:
     pass
 
 from test.utils import supports_bfloat16
+from transformers.models.granite.configuration_granite import GraniteConfig
+from transformers.models.granite.modeling_granite import GraniteMLP
 from transformers.models.llama.configuration_llama import LlamaConfig
 from transformers.models.llama.modeling_llama import LlamaMLP
 from transformers.models.mixtral.configuration_mixtral import MixtralConfig
 from transformers.models.mixtral.modeling_mixtral import MixtralExperts
 from transformers.models.phi3.configuration_phi3 import Phi3Config
 from transformers.models.phi3.modeling_phi3 import Phi3MLP
+from transformers.models.smollm3.configuration_smollm3 import SmolLM3Config
+from transformers.models.smollm3.modeling_smollm3 import SmolLM3MLP
 
 import liger_kernel.ops.swiglu as swiglu_ops
 
@@ -840,3 +844,23 @@ def test_triton_silumul_cuda_graph(shape, dtype):
 
     max_abs_diff = (graph_out.float() - eager_out.float()).abs().max().item()
     assert max_abs_diff == 0.0, f"graph vs eager mismatch: max_abs_diff={max_abs_diff}"
+
+
+@pytest.mark.parametrize(
+    "config_class, mlp_class",
+    [(LlamaConfig, LlamaMLP), (GraniteConfig, GraniteMLP), (SmolLM3Config, SmolLM3MLP)],
+)
+def test_swiglu_mlp_keeps_mlp_bias(config_class, mlp_class):
+    config = config_class(
+        hidden_size=64, intermediate_size=128, num_attention_heads=4, hidden_act="silu", mlp_bias=True
+    )
+    reference = mlp_class(config).to(device)
+    for name, param in reference.named_parameters():
+        if name.endswith("bias"):
+            torch.nn.init.ones_(param)
+
+    liger = LigerSwiGLUMLP(config).to(device)
+    liger.load_state_dict(reference.state_dict())  # strict: the bias keys must exist
+
+    x = torch.randn(2, 8, config.hidden_size, device=device)
+    torch.testing.assert_close(liger(x), reference(x))
